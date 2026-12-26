@@ -1,0 +1,14 @@
+import streamlit as st
+from api import call
+STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
+
+def show():
+    st.header("🛵 My orders")
+    st.button("Refresh status")
+    orders = call("GET", "/api/orders") or []
+    if not orders: st.info("Abhi tak koi order nahi.")
+    for o in orders:
+        with st.container(border=True):
+            st.write(f"**Order #{o['order_id']}** · ₹{o['total']} · **{o['status']}**  \n{', '.join(o['items'])}")
+            if o["status"] in STEPS: st.progress((STEPS.index(o["status"]) + 1) / 5)
+            if o["status"] in STEPS[:2] and st.button("Cancel order", key=f"c{o['order_id']}") and call("POST", f"/api/orders/{o['order_id']}/cancel"): st.rerun()

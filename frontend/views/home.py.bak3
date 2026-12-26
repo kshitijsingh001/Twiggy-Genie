@@ -1,0 +1,99 @@
+import streamlit as st
+from api import call
+from style import card, e
+from views import cart
+
+CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"]
+
+def deliver_to(city):
+    if call("POST", "/api/city", json={"city": city}):
+        st.session_state.flash = f"📍 Ab delivery {city} mein hogi"
+        st.rerun()
+
+def set_diet(diet):
+    if call("POST", "/api/diet", json={"diet": diet}):
+        st.session_state.flash = f"Diet ab {diet} hai"
+        st.rerun()
+
+def hear():
+    """Voice -> text -> search box. Must run before the search box is drawn."""
+    ss = st.session_state
+    audio = st.audio_input("🎤 Bolke search karo")
+    if audio and audio.file_id != ss.get("heard"):
+        ss.heard = audio.file_id
+        with st.spinner("Sun raha hoon…"):
+            r = call("POST", "/api/transcribe", content=audio.getvalue())
+        if r and r["text"]: ss.q = r["text"]
+
+def add(d, others):
+    for i in others:  # a cart holds one restaurant: clear the other one first
+        if not call("POST", "/api/cart", json={"dish_id": i["dish_id"], "quantity": -i["quantity"]}): return
+    if call("POST", "/api/cart", json={"dish_id": d["dish_id"]}):
+        st.session_state.flash = f"✅ {d['name']} cart mein add ho gaya"
+        st.rerun()
+
+def grid(data, items):
+    st.markdown("".join(f'<span class="chip">{e(c)}</span>' for c in data["chips"]), unsafe_allow_html=True)
+    st.caption(f"{data['total']} dishes mili · 🛡️ {data['hidden']} unsafe dishes chhupayi gayi")
+    if not data["items"]: st.info("Kuch nahi mila. Chhota naam ya zyada budget try karein.")
+    qty = {i["dish_id"]: i["quantity"] for i in items}
+    cols = st.columns(3)
+    for n, d in enumerate(data["items"]):
+        with cols[n % 3]:
+            card(d)
+            others = [i for i in items if i["restaurant_id"] != d["restaurant_id"]]
+            if not d["is_open"]: label = "Closed now"
+            elif not d["diet_ok"]: label = "Not in your diet"
+            elif not d["orderable"]: label = f"Only in {d['city']}"
+            elif others: label = "Replace cart"
+            elif d["dish_id"] in qty: label = f"In cart: {qty[d['dish_id']]} ➕"
+            else: label = "Add +"
+            a, b = st.columns(2)
+            if a.button(label, key=f"add{d['dish_id']}", disabled=not d["orderable"]): add(d, others)
+            if b.button("View menu", key=f"menu{d['dish_id']}"):
+                st.session_state.update(rid=d["restaurant_id"], rname=d["restaurant"], page="Restaurant", limit=24); st.rerun()
+    if data["total"] > len(data["items"]) and st.button("Load more"):
+        st.session_state.limit = st.session_state.get("limit", 24) + 24; st.rerun()
+
+def show(me, restaurant=False):
+    ss = st.session_state
+    if "flash" in ss: st.toast(ss.pop("flash"))
+    items = (call("GET", "/api/cart") or {}).get("items", [])
+    main, side = st.columns([3, 1])
+    with main:
+        params = {"limit": min(ss.get("limit", 24), 300)}
+        if restaurant:
+            if st.button("← Back to search"):
+                ss.update(page="Home", limit=24); st.rerun()
+            st.header(ss.rname)
+            params["restaurant_id"] = ss.rid
+        else:
+            diets = ["veg", "jain", "eggetarian", "nonveg"]
+            diet = st.radio("My diet", diets, index=diets.index(me["diet"]), horizontal=True, key=f"diet{me['diet']}")
+            if diet != me["diet"]: set_diet(diet)
+            hear()
+            q = st.text_input("Aaj kya khaoge?", placeholder="biryani in Delhi under 400, no egg", key="q")
+            # The city box follows the prompt whenever the prompt changes
+            if q != ss.get("last_q"):
+                ss.last_q = q
+                found = call("GET", "/api/catalog", params={"q": q, "limit": 1})
+                asked = found and found["asked_city"]
+                if asked:
+                    ss.city = asked
+                    if asked != me["city"] and not items: deliver_to(asked)
+            ss.setdefault("city", me["city"])
+            picked = st.selectbox("📍 City", CITIES, key="city")
+            if picked != me["city"]:
+                if not items: deliver_to(picked)
+                st.warning(f"Aap {picked} dekh rahe hain, cart {me['city']} ka hai.")
+                if st.button(f"Deliver to {picked} (cart khaali hoga)"): deliver_to(picked)
+            params["q"], params["city"] = q, picked
+            if st.checkbox("Sab cities dikhao"): params["city"] = "All cities"
+        data = call("GET", "/api/catalog", params=params)
+        if data and not restaurant and not data["total"] and not data["asked_city"] and params["city"] != "All cities":
+            more = call("GET", "/api/catalog", params={**params, "city": "All cities"})
+            if more and more["total"]:
+                st.info(f"{params['city']} mein nahi mila, isliye doosri cities ke results dikha rahe hain.")
+                data = more
+        if data: grid(data, items)
+    with side: cart.panel(me)

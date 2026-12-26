@@ -1,0 +1,41 @@
+import streamlit as st
+from api import call
+from style import card, e
+from views import cart
+
+def grid(data):
+    st.markdown("".join(f'<span class="chip">{e(c)}</span>' for c in data["chips"]), unsafe_allow_html=True)
+    st.caption(f"{data['total']} dishes mili · 🛡️ {data['hidden']} unsafe dishes chhupayi gayi")
+    if not data["items"]: st.info("Kuch nahi mila. Chhota naam try karo, price badhao, ya city 'All cities' karo.")
+    cols = st.columns(3)
+    for n, d in enumerate(data["items"]):
+        with cols[n % 3]:
+            card(d)
+            a, b = st.columns(2)
+            if a.button("Add +", key=f"add{d['dish_id']}", disabled=not d["orderable"], help=None if d["orderable"] else "Closed, or outside your city"):
+                if call("POST", "/api/cart", json={"dish_id": d["dish_id"]}): st.rerun()
+            if b.button("View menu", key=f"menu{d['dish_id']}"):
+                st.session_state.update(rid=d["restaurant_id"], rname=d["restaurant"], page="Restaurant", limit=24); st.rerun()
+    if data["total"] > len(data["items"]) and st.button("Load more"):
+        st.session_state.limit = st.session_state.get("limit", 24) + 24; st.rerun()
+
+def show(me, restaurant=False):
+    main, side = st.columns([3, 1])
+    with main:
+        ss = st.session_state
+        if restaurant:
+            if st.button("← Back to search"):
+                ss.update(page="Home", limit=24); st.rerun()
+            st.header(ss.rname)
+            params = {"restaurant_id": ss.rid}
+        else:
+            q = st.text_input("Aaj kya khaoge?", placeholder="chicken biryani under 300, no egg, rating 4", key="q")
+            cities = [me["city"], "All cities"] + [c for c in ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"] if c != me["city"]]
+            params = {"q": q, "city": st.selectbox("City", cities)}
+        params["limit"] = min(ss.get("limit", 24), 300)
+        if data := call("GET", "/api/catalog", params=params):
+            if not data["items"] and not restaurant and params["city"] != "All cities":
+                other = call("GET", "/api/catalog", params={**params, "city": "All cities"})
+                if other and other["total"]: st.info(f"Is city mein nahi, par doosri cities mein {other['total']} dishes hain. City 'All cities' chunein (prompt mein city ka naam ho to hata dein).")
+            grid(data)
+    with side: cart.panel(me)

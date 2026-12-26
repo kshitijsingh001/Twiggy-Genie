@@ -1,0 +1,18 @@
+import streamlit as st
+from api import call
+from views import cart
+
+def show(me):
+    ss = st.session_state
+    main, side = st.columns([3, 1])
+    with main:
+        st.header("💬 Genie")
+        if not call("GET", "/health")["ai"]: st.warning("AI chat ke liye .env mein GROQ_API_KEY daalein. Search aur cart bina key ke chalte hain.")
+        for m in ss.history: st.chat_message(m["role"]).text(m["content"])
+        if text := st.chat_input("Something spicy under ₹300, no peanuts"):
+            with st.spinner("Genie soch raha hai…"): r = call("POST", "/api/chat", json={"message": text, "history": ss.history})
+            if r:
+                ss.history += [{"role": "user", "content": text}, {"role": "assistant", "content": r["reply"]}]
+                ss.logs += r["tools"]; st.rerun()
+        with st.expander("🔧 Tool execution log"): st.json(ss.logs)
+    with side: cart.panel(me)
