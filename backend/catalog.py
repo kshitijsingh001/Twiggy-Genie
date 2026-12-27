@@ -144,6 +144,9 @@ def catalog(u, q="", city="", restaurant_id="", limit=24, section=""):
     centres = {}
 
     def matches(d):
+        if f["words"] and set(f["words"]) <= {"sweet", "sweets", "dessert", "desserts", "desert", "meetha", "meethi", "mitha", "mithai"}:
+            is_sweet = any(x in d["name"].lower() for x in ("jamun", "rasmalai", "custard", "brownie", "chikki"))
+            return is_sweet and (f["diet"] not in ("veg", "jain", "nonveg") or SECTIONS[f["diet"]](d))
         if ai: return ai_match(d, ai, f["diet"])
         for words, diet, dish, loose in matchers:
             text = d["name"] if dish or loose else f"{d['name']} {d['restaurant']} {d['cuisine']}"
