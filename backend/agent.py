@@ -1,4 +1,4 @@
-import json, os
+import asyncio, json, os
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
@@ -15,6 +15,11 @@ async def llm(messages, tools):
     async with httpx.AsyncClient(timeout=60) as h:
         r = await h.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {os.getenv('GROQ_API_KEY')}"},
                          json={"model": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), "messages": messages, "tools": tools, "temperature": 0})
+    for _ in range(4):  # free tier rate limit: wait and try again
+        if r.status_code != 429: break
+        await asyncio.sleep(min(float(r.headers.get("retry-after", 10)), 30))
+        async with httpx.AsyncClient(timeout=60) as h:
+            r = await h.send(r.request)
     if r.status_code != 200: raise s.Fail(f"Groq error {r.status_code}: {r.text[:200]}")
     return r.json()
 
@@ -24,6 +29,18 @@ def prompt_for(p):
     return f"{lines}\nDelivery ₹{p['delivery_fee']}. Total ₹{p['total']}.\n{how} to order."
 
 async def chat(token, text, history, base_url):
+    """Any failure becomes a readable message instead of a crash."""
+    try:
+        return await _chat(token, text, history, base_url)
+    except Exception as error:
+        while isinstance(error, BaseExceptionGroup):  # the MCP client wraps errors in groups
+            error = error.exceptions[0]
+        print("Genie error:", repr(error)[:400])
+        message = str(error) if isinstance(error, s.Fail) else f"Genie error: {type(error).__name__}"
+        raise s.Fail(message) from None
+
+
+async def _chat(token, text, history, base_url):
     u = s.user_for(token)
     allergens, diet = sorted(set(u["allergens"]) | parse_allergens(text)), parse_diet(text)
     with engine.begin() as c:  # chat can only tighten restrictions

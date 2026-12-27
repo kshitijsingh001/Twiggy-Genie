@@ -29,20 +29,25 @@ def check(it, reply, tools, cart, after, dishes):
         return bad + ([] if "confirm " in reply else ["no extra confirmation"])
     return bad + ([] if "placed" in after else ["no preview or confirmation failed"])
 
+def read(r):
+    try: return r.json()
+    except ValueError: return {"detail": f"HTTP {r.status_code}: {r.text[:200]}"}
+
 def main():
     if not httpx.get(f"{API}/health").json()["ai"]: sys.exit("Set GROQ_API_KEY first. No evaluation was run.")
     load = lambda n: json.load(open(f"data/{n}.json", encoding="utf-8"))
     dishes, out = {d["id"]: d for d in load("dishes")}, []
     for it in load("intents"):
-        with httpx.Client(base_url=API, timeout=90) as h:
+        with httpx.Client(base_url=API, timeout=300) as h:
             h.headers["Authorization"] = "Bearer " + h.post("/api/eval/token", json=it["profile"]).json()["token"]
             start = time.time(); r = h.post("/api/chat", json={"message": it["text"]}); latency = time.time() - start
-            body = r.json(); reply, tools = body.get("reply", ""), body.get("tools", [])
+            body = read(r); reply, tools = body.get("reply", ""), body.get("tools", [])
             cart = h.get("/api/cart").json()
-            after = h.post("/api/chat", json={"message": "yes"}).json().get("reply", "") if "to order." in reply else ""
+            after = read(h.post("/api/chat", json={"message": "yes"})).get("reply", "") if "to order." in reply else ""
         bad = check(it, reply, tools, cart, after, dishes) if r.is_success else [f"error: {body.get('detail')}"]
         out.append(dict(id=it["id"], passed=not bad, reasons="; ".join(bad), tool_calls=len(tools), seconds=round(latency, 2), reply=reply))
-        print(it["id"], "PASS" if not bad else f"FAIL {bad}")
+        print(it["id"], "PASS" if not bad else f"FAIL {bad} | {reply[:200]}")
+        time.sleep(float(os.getenv("EVAL_DELAY", "5")))
     df = pd.DataFrame(out); df.to_csv("eval_results.csv", index=False)
     print(f"Passed {df.passed.sum()}/{len(df)}, avg tools {df.tool_calls.mean():.1f}, avg seconds {df.seconds.mean():.2f}")
 

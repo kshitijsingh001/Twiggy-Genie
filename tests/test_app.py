@@ -106,12 +106,16 @@ def test_catalog_prompts():
     for junk in ("", "!!!", "xyzabc", "' or 1=1 --", "((( ₹", "rating 9"):
         assert h.get("/api/catalog", params={"q": junk}).status_code == 200
 
+def _search(ui, text, city="Bengaluru"):
+    ui.session_state["q"] = text; ui.run()
+    next(x for x in ui.selectbox if x.label == "📍 City").set_value(city).run()
+
 def test_streamlit_journey():
     ui = AppTest.from_file("../frontend/app.py", default_timeout=30).run()
     ui.text_input(key="se").set_value("ui@test.com"); ui.text_input(key="sp").set_value("password1"); ui.selectbox(key="diet").set_value("nonveg")
     def press(match): next(b for b in ui.button if match(b) and not b.disabled).click().run()
     press(lambda b: b.label == "Create account")
-    ui.text_input(key="q").set_value("paneer").run()
+    _search(ui, "paneer")
     for label in ("Add +", "Preview order", "✅ Confirm and place order"): press(lambda b: b.label == label)
     press(lambda b: b.label == "View menu"); press(lambda b: b.label == "← Back to search")
     press(lambda b: b.label == "My orders")
@@ -121,3 +125,81 @@ def test_streamlit_journey():
     press(lambda b: b.label == "Log out")
     ui.text_input(key="le").set_value("ui@test.com"); ui.text_input(key="lp").set_value("password1"); press(lambda b: b.label == "Log in")
     assert "token" in ui.session_state and not ui.exception
+
+def test_voice_endpoint(monkeypatch):
+    h, _ = client()
+    assert "GROQ_API_KEY" in h.post("/api/transcribe", content=b"x").json()["detail"]
+    async def fake(self, url, **kw): return httpx.Response(200, json={"text": "biryani in Delhi."})
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake); monkeypatch.setenv("GROQ_API_KEY", "test")
+    assert h.post("/api/transcribe", content=b"wav").json() == {"text": "biryani in Delhi"}
+
+def test_sections():
+    h, _ = client()
+    get = lambda **p: h.get("/api/catalog", params={"city": "All cities", "limit": 300, **p}).json()
+    for name, kind in (("veg", "veg"), ("nonveg", "nonveg"), ("eggetarian", "egg"), ("jain", "veg")):
+        assert {d["veg_type"] for d in get(section=name)["items"]} == {kind}
+    r = get(q="idli dosa or veg biryani", section="nonveg")
+    assert r["total"] == 0 and r["elsewhere"]["veg"] > 0
+    names = " ".join(d["name"] for d in get(q="idli dosa or veg biryani", section="veg")["items"])
+    assert all(w in names for w in ("Idli", "Dosa", "Biryani"))
+    ui = AppTest.from_file("../frontend/app.py", default_timeout=30).run()
+    ui.text_input(key="se").set_value("sec@test.com"); ui.text_input(key="sp").set_value("password1")
+    next(b for b in ui.button if b.label == "Create account").click().run()
+    ui.radio(key="section").set_value("nonveg").run()
+    _search(ui, "masala dosa")
+    assert any("Oops" in w.value for w in ui.warning)
+    next(b for b in ui.button if b.label.startswith("🟢 Veg")).click().run()
+    assert not ui.exception and any(b.label == "Add +" for b in ui.button)
+
+def test_budget_warning_only_when_asked():
+    ui = AppTest.from_file("../frontend/app.py", default_timeout=30).run()
+    ui.text_input(key="se").set_value("bud@test.com"); ui.text_input(key="sp").set_value("password1")
+    next(b for b in ui.button if b.label == "Create account").click().run()
+    _search(ui, "paneer")
+    add = lambda: next(b for b in ui.button if (b.label == "Add +" or b.label.startswith("In cart")) and not b.disabled).click().run()
+    add(); add(); add()
+    assert not any("Psst" in w.value for w in ui.warning)
+    _search(ui, "paneer under 300")
+    assert any("₹300 you asked for" in w.value for w in ui.warning)
+
+def test_allergen_word_means_exclude():
+    h, _ = client()
+    for q in ("peanut allergen dishes", "peanut allergic", "allergy peanut", "show peanut allergen free dishes"):
+        r = h.get("/api/catalog", params={"q": q, "city": "All cities", "limit": 300}).json()
+        assert "No peanut" in r["chips"] and r["items"] and not any("peanut" in d["allergens"] for d in r["items"]), q
+
+def test_city_rules():
+    ui = AppTest.from_file("../frontend/app.py", default_timeout=30).run()
+    ui.text_input(key="se").set_value("rules@test.com"); ui.text_input(key="sp").set_value("password1")
+    next(b for b in ui.button if b.label == "Create account").click().run()
+    box = lambda: next(x for x in ui.selectbox if x.label == "📍 City")
+    seen = lambda: [m.value for m in ui.markdown if 'class="card"' in m.value]
+    assert box().value is None and not seen()
+    ui.session_state["q"] = "biryani under 300"; ui.run()
+    assert box().value is None and not seen() and any("select your city" in i.value for i in ui.info)
+    box().set_value("Bengaluru").run()
+    assert not seen() and any(s.value == "No result found" for s in ui.subheader)
+    ui.session_state["q"] = "biryani city = hyderabad"; ui.run()
+    assert not ui.exception and box().value == "Hyderabad" and seen() and all("Hyderabad" in c for c in seen())
+
+def test_smart_search(monkeypatch):
+    import json
+    from backend import catalog as cat
+    h, _ = client()
+    get = lambda q: h.get("/api/catalog", params={"q": q, "limit": 300}).json()
+    reply = {"dishes": ["Gulab Jamun", "Rasmalai", "Made Up Dish"], "city": "Pune", "max_price": 200, "allergens": ["peanut", "bogus"]}
+    monkeypatch.setattr(cat, "_ask", lambda q: json.dumps(reply)); monkeypatch.setenv("GROQ_API_KEY", "test")
+    r = get("I am in the mood for something sweet over in Poona, not more than two hundred")
+    assert r["asked_city"] == "Pune" and r["items"] and all(d["name"].split(" (")[0] in ("Gulab Jamun", "Rasmalai") and d["price"] <= 200 for d in r["items"])
+    reply = {"dishes": [], "not_on_menu": True}
+    assert get("sushi please")["total"] == 0
+    def broken(q): raise OSError()
+    monkeypatch.setattr(cat, "_ask", broken)
+    assert get("paneer")["total"] > 0  # falls back to the rules
+
+def test_llm_failure_is_readable(monkeypatch):
+    async def bad(messages, tools): raise s.Fail("Groq error 429: rate limit")
+    monkeypatch.setattr(agent, "llm", bad); monkeypatch.setenv("GROQ_API_KEY", "test")
+    h, _ = client()
+    r = h.post("/api/chat", json={"message": "dosa"})
+    assert r.status_code == 400 and "429" in r.json()["detail"], (r.status_code, r.text)

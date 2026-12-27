@@ -1,6 +1,7 @@
 """Database search for the UI: a typed or spoken prompt becomes filters."""
 import json
 import os
+import math
 import re
 from functools import lru_cache
 import httpx
@@ -13,9 +14,14 @@ CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"]
 ALIAS = {"bangalore": "bengaluru", "bombay": "mumbai", "new delhi": "delhi", "biriyani": "biryani", "briyani": "biryani", "non veg": "nonveg", "non-veg": "nonveg"}
 A = r"(?:dairy|milk|gluten|wheat|soya?|peanuts?|tree ?nuts?|nuts?|eggs?|shellfish|prawns?|seafood)"
 NEG = rf"(?:allerg(?:ic|y) to|allergens?|no|without|avoid|bina)\s+{A}(?:(?:\s*,\s*|\s+(?:and|or|aur)\s+){A})*|{A}[ -](?:free|allergy|nahi|mat)"
-MONEY = r"(?:(?:under|below|within|less than|up ?to|max|budget|price)\s*(?:is|of)?\s*(?:₹|rs\.?)?\s*[\d,]+(?!\s*min))|(?:₹|\brs\.?)\s*[\d,]+|\b[\d,]+\s*(?:₹|rs\b|rupees|rupaye|ke andar|se kam|tak\b|budget)"
+MONEY = r"(?:(?:not more than|no more than|under|below|within|less than|up ?to|max|budget|price)\s*(?:is|of)?\s*(?:₹|rs\.?)?\s*[\d,]+(?![\d,]|\s*min))|(?:₹|\brs\.?)\s*[\d,]+|\b[\d,]+\s*(?:₹|rs\b|rupees|rupaye|ke andar|se kam|tak\b|budget)"
 RATING = r"(?:rating|rated)\D{0,10}[1-5](?:\.\d)?|[1-5](?:\.\d)?\s*(?:\+|stars?|rating)"
 STOP = set("a an the i im am me my show find get order want need some any food dish dishes restaurant restaurants in from at of for with and or please pls mujhe chahiye khana khane hai dikhao dikha do mangao ka ki ke ko se city price rating rated star above plus spicy teekha veg vegetarian jain eggetarian nonveg allergic allergy to no without free avoid under below within rs rupees less than best good tasty cheap aur wala wali option options near deliver delivery search eat lunch dinner".split())
+
+ETA = r"(?:(?:arrives?|delivered|delivery|deliver)\s*)?(?:in|within|under)?\s*(\d+)\s*(?:minutes|mins|min)\b"
+STOP |= set("something anything pure order that which arrives arrive delivered delivery within in minutes hungry kuch jaldi khilao m s re ve".split())
+
+STOP |= set("all available disease list what is are there everything anything can you give see have".split())
 
 def parse(text):
     t = text.lower()
@@ -31,7 +37,9 @@ def parse(text):
          "min_rating": float(re.search(r"[1-5](?:\.\d)?", rating[0])[0]) if rating else 0,
          "diet": next((d for d in ("jain", "eggetarian", "nonveg") if re.search(rf"\b{d}\b", t)), "veg" if re.search(r"\bveg(?:etarian)?\b", t) else None),
          "spicy": bool(re.search(r"\b(spicy|teekha)\b", t))}
-    rest = re.sub(rf"{NEG}|{RATING}|{MONEY}", " ", t)
+    minutes = re.search(ETA, t)
+    f["minutes"] = int(minutes[1]) if minutes else None
+    rest = re.sub(rf"{NEG}|{RATING}|{ETA}|{MONEY}", " ", t)
     if "allerg" in t: rest = re.sub(rf"\b{A}\b|\ballerg\w*", " ", rest)
     skip = STOP | {c.lower() for c in CITIES}
     f["words"] = [w for w in re.findall(r"[a-z0-9]+", rest) if w not in skip]
@@ -116,7 +124,7 @@ def catalog(u, q="", city="", restaurant_id="", limit=24, section=""):
     texts = {f"{d['name']} {d['restaurant']} {d['cuisine']}" for d in everything}
     # "idli, dosa or veg biryani": every part is its own search, results are combined
     searches = []
-    for part in re.split(r",|\bor\b|\band\b|&", re.sub(rf"{NEG}|{RATING}|{MONEY}", " ", q.lower())):
+    for part in re.split(r",|\bor\b|\band\b|&", re.sub(rf"{NEG}|{RATING}|{ETA}|{MONEY}", " ", q.lower())):
         p = parse(part)
         words = [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in p["words"]]
         words = [w for w in words if any(has([w], t) for t in texts)] or words
@@ -128,6 +136,12 @@ def catalog(u, q="", city="", restaurant_id="", limit=24, section=""):
         # "idli dosa" names two dishes: if no single dish has all words, any one is enough
         loose = not dish and len(words) > 1 and all(any(has([w], d["name"]) for d in everything) for w in words)
         matchers.append((words, diet, dish, loose))
+
+    def eta(d):  # prep time + travel from the city centre
+        near = [x for x in everything if x["city"] == d["city"]]
+        lat, lng = centres.setdefault(d["city"], (sum(x["lat"] for x in near) / len(near), sum(x["lng"] for x in near) / len(near)))
+        return math.ceil(d["prep_minutes"] + math.hypot(d["lat"] - lat, (d["lng"] - lng) * math.cos(math.radians(lat))) * 111 * 3)
+    centres = {}
 
     def matches(d):
         if ai: return ai_match(d, ai, f["diet"])
@@ -141,6 +155,7 @@ def catalog(u, q="", city="", restaurant_id="", limit=24, section=""):
         if restaurant_id and d["restaurant_id"] != restaurant_id: continue
         if not restaurant_id and city != "All cities" and d["city"] != city: continue
         if not matches(d): continue
+        if f["minutes"] and eta(d) > f["minutes"]: continue
         if f["max_price"] and d["price"] > f["max_price"]: continue
         if d["rating"] < f["min_rating"] or (f["spicy"] and d["spice_level"] < 3): continue
         if violations("nonveg", blocked, d) or ("egg" in blocked and d["veg_type"] == "egg"):
@@ -155,5 +170,5 @@ def catalog(u, q="", city="", restaurant_id="", limit=24, section=""):
         out.append({"dish_id": d["id"], **{k: d[k] for k in keys}, "is_open": bool(d["is_open"]), "diet_ok": diet_ok,
                     "orderable": bool(d["is_open"]) and d["city"] == u["city"] and diet_ok})
     chips = [f"No {a}" for a in sorted(blocked)] + ([f["diet"]] if f["diet"] else []) + ([f"≤ ₹{f['max_price']}"] if f["max_price"] else []) \
-        + ([f"★ {f['min_rating']}+"] if f["min_rating"] else []) + (["spicy"] if f["spicy"] else []) + ([city] if not restaurant_id else [])
+        + ([f"★ {f['min_rating']}+"] if f["min_rating"] else []) + (["spicy"] if f["spicy"] else []) + ([f"⏱ {f['minutes']} min"] if f["minutes"] else []) + ([city] if not restaurant_id else [])
     return {"items": out, "total": len(items), "elsewhere": elsewhere, "hidden": hidden, "chips": chips, "city": city, "asked_city": f["city"]}

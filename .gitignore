@@ -1,8 +1,9 @@
+.venv
 .env
-.venv/
-__pycache__/
-.pytest_cache/
-*.pyc
 *.db
-.streamlit/secrets.toml
-.vscode/
+__pycache__
+eval_results.csv
+
+*.bak*
+
+*.bak*
